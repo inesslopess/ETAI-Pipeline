@@ -256,6 +256,24 @@ So yes, partly: the most unusual 5% reoffend more often, especially with Isolati
 
 **Was my guess right?** Yes, it didn't help. No difference is significant (all p > 0.2), and LOF is even a little worse for XGBoost. As I expected, the anomaly score is calculated only from columns the model already has, so it doesn't add new information: it is a summary of "young with many priors", which XGBoost can learn by itself from `age` and `priors_count`. The top outliers do reoffend more, but because of their age and priors, not because they are unusual. So I kept `method: "none"`.
 
+# Week 12 – Time-dependent data
+
+When the data has dates, the model must never learn from the future. The question to ask about every split, feature and label is: *at the moment of the prediction, could I have known this?*
+
+The COMPAS dataset has no date column, so the rows can't be put in time order, and the shuffled stratified folds stay.
+
+All four mistakes make the score look better than it would be in real life.
+- Rolling average that includes future days 
+- Shuffled folds 
+- Filling missing days using the next reading
+- No gap between training and validation 
+
+**What I would change if the data had dates (as we have been done in the project)**
+
+- **Folds and test set:** train on older rows and validate on newer ones, instead of shuffling.
+- **Gap:** if the target looks 90 days ahead, leave 90 days between training and validation.
+- **Features:** use only what happened before each row's date.
+
 ## Project structure
 
 ```
@@ -300,6 +318,7 @@ This table is updated after each practical class, so you can always see what cha
 | 10 | Missing values & deployment | Numeric imputer as a setting (`_NUMERIC_IMPUTERS`: median, mean, knn, iterative, random_forest; `imputation` options in `config.yaml`); numeric columns scaled first, then imputed; imputer in the scoreboard and report header. Compared with the corrected paired t-test (no significant difference, so median kept). `main.py` saves the best fitted pipeline to `models/model.joblib`; new `predict.py` predicts a new CSV from the terminal, one row out per row in. |
 | 10 | Extra challenges B2 & B4 | B2: `use_categorical` lets the numeric imputer also see the categorical columns (`NumericImputerWithHelpers`); `compare_imputers.py` measures the guesses on hidden values (`age` error more than halved, model score not significantly different, so left off). B4: `predict.py` stops with a clear message when a column is missing, library versions saved next to the model and checked when loading, `tests/test_predict.py`. |
 | 11 | Outliers & anomaly score | Optional `AnomalyScore` step after the preprocessor (`anomaly.method` in `config.yaml`: none, isolation_forest, lof), fitted on each fold's training rows, adds one `anomaly_score` column; method in the scoreboard and report header, `anomaly_score` in the kept features. `check_anomalies.py`: the top 5% most unusual reoffend more (65% vs 44% for Isolation Forest), but the score didn't improve logistic regression or XGBoost (no significant difference), so left at `none`. |
+| 12 | Time-dependent data | No code change: COMPAS has no date column, so the shuffled stratified folds stay. The README explains what would change with dated data (time-ordered folds, a gap, past-only features). |
 
 ## Environment setup
 

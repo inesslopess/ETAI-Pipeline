@@ -5,6 +5,8 @@ import optuna
 from sklearn.base import clone
 from sklearn.model_selection import cross_val_score
 
+from src.evaluate import with_tuned_threshold
+
 
 def tune_pipeline(pipeline, X, y, cv, scorer,
                   search_space: dict, n_trials: int,
@@ -79,13 +81,20 @@ def tune_pipeline(pipeline, X, y, cv, scorer,
 
 def nested_cross_validate(pipeline, X, y, outer_cv, inner_cv, scorers: dict,
                           selection_metric: str, search_space: dict,
-                          n_trials: int, random_state: int, n_jobs: int = 1):
+                          n_trials: int, random_state: int, n_jobs: int = 1,
+                          threshold_scorer=None):
     """
     Honest estimate of the tuning procedure.
 
     For every outer fold: tune on the outer-training rows (on
     `selection_metric`), refit, and score every metric on the
     outer-validation rows, which took no part in the tuning.
+
+    Threshold tuning (`threshold_scorer` given, two classes only): after
+    the hyperparameters are chosen, the yes/no threshold is chosen too,
+    with `inner_cv` on the same outer-training rows, to maximise
+    `threshold_scorer`. The fold's metrics use that threshold, and the
+    row gets a `threshold` column.
 
     Returns (fold_scores, oof_proba), like cross_validate_pipeline,
     plus `inner_best` and the chosen hyperparameters per fold.
@@ -105,6 +114,10 @@ def nested_cross_validate(pipeline, X, y, outer_cv, inner_cv, scorers: dict,
             search_space, n_trials, random_state, n_jobs
         )
 
+        if threshold_scorer is not None:
+            # Second step: the threshold, on this fold's training rows only.
+            best_pipeline = with_tuned_threshold(best_pipeline, threshold_scorer, inner_cv)
+
         best_pipeline.fit(X_train, y_train)
 
         train_score = selection_scorer(best_pipeline, X_train, y_train)
@@ -121,6 +134,7 @@ def nested_cross_validate(pipeline, X, y, outer_cv, inner_cv, scorers: dict,
             "validation": val_scores[selection_metric],
             "gap": train_score - val_scores[selection_metric],
             **val_scores,
+            **({"threshold": best_pipeline.best_threshold_} if threshold_scorer is not None else {}),
             "inner_best": study.best_value,
             **study.best_params
         })

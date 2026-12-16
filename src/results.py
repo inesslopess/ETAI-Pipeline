@@ -27,6 +27,21 @@ def versions_path(model_path: str) -> str:
     return os.path.splitext(model_path)[0] + "_versions.json"
 
 
+def threshold_path(model_path: str) -> str:
+    """models/model.joblib -> models/model_threshold.json"""
+    return os.path.splitext(model_path)[0] + "_threshold.json"
+
+
+def save_threshold(threshold: float, metric, model_path: str) -> None:
+    """
+    Saves the yes/no threshold next to the model (predict.py reads it).
+    `metric` is the metric it was tuned on (None = not tuned: 0.5).
+    """
+    os.makedirs(os.path.dirname(model_path) or ".", exist_ok=True)
+    with open(threshold_path(model_path), "w") as f:
+        json.dump({"threshold": float(threshold), "metric": metric}, f, indent=2)
+
+
 def save_model(pipeline, model_path: str) -> None:
     """Saves the fitted pipeline, and the library versions it was saved with next to it."""
     os.makedirs(os.path.dirname(model_path) or ".", exist_ok=True)

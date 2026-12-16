@@ -5,13 +5,18 @@ import pandas as pd
 
 from scipy import stats
 from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
     classification_report,
     confusion_matrix,
+    f1_score,
     fbeta_score,
     get_scorer,
     make_scorer,
+    precision_score,
+    recall_score,
 )
-from sklearn.model_selection import cross_validate
+from sklearn.model_selection import TunedThresholdClassifierCV, cross_validate
 
 
 def build_scorers(metrics: list) -> dict:
@@ -87,6 +92,11 @@ def cross_validate_pipeline(
     for name in scorers:
         fold_scores[name] = scores[f"test_{name}"]
 
+    # Threshold tuning: a pipeline wrapped in TunedThresholdClassifierCV (with_tuned_threshold)
+    # learned its own yes/no threshold in each fold, on that fold's training rows only.
+    if hasattr(scores["estimator"][0], "best_threshold_"):
+        fold_scores["threshold"] = [model.best_threshold_ for model in scores["estimator"]]
+
     # One probability column per class (2 for yes/no, 3 for Low/Medium/High),
     # in sklearn's order (sorted), named after the class.
     classes = np.unique(y)
@@ -136,11 +146,77 @@ def cv_report(
     return "\n".join(lines)
 
 
-def predict_from_proba(oof_proba: pd.DataFrame, threshold: float = 0.5) -> pd.Series:
+def with_tuned_threshold(pipeline, scorer, cv) -> TunedThresholdClassifierCV:
+    """
+    The pipeline, plus a yes/no threshold chosen by cross-validation (`cv`)
+    on the rows it is fitted on, to maximise `scorer`. Two classes only.
+    The probabilities don't change (so roc_auc doesn't either): only predict()
+    and the metrics that use it (accuracy, recall, ...) move.
+    """
+    return TunedThresholdClassifierCV(pipeline, scoring=scorer, cv=cv)
+
+
+def oof_thresholds(fold_scores: pd.DataFrame, cv, X, y) -> pd.Series:
+    """
+    Each row's threshold: the one tuned in the fold where that row was a
+    validation row (never chosen on the row itself). Same cv = the same folds.
+    """
+    thresholds = pd.Series(np.nan, index=X.index)
+    for (_, val_idx), threshold in zip(cv.split(X, y), fold_scores["threshold"]):
+        thresholds.iloc[val_idx] = threshold
+    return thresholds
+
+
+def threshold_rule(threshold) -> str:
+    """How the yes/no answers were made, for the reports: 0.5, or each fold's own threshold."""
+    if np.ndim(threshold) == 0:
+        return f"threshold {threshold}"
+    return "each fold's own tuned threshold"
+
+
+def threshold_comparison_report(y_true, oof_proba: pd.DataFrame, thresholds: pd.Series, extras: pd.DataFrame,
+                                sensitive_attr: str = "race", threshold_metric: str = "") -> str:
+    """
+    The trade-off of the tuned threshold. The same out-of-fold probabilities,
+    turned into yes/no at 0.5 and at each fold's tuned threshold. Two classes only.
+    """
+    positive = oof_proba.columns[1]
+    y_true = pd.Series(y_true).values
+    groups = extras[sensitive_attr].astype(object).fillna("unknown").values
+    columns = {}
+
+    for label, threshold in [("at 0.5", 0.5), (f"tuned ({threshold_metric})", thresholds)]:
+        y_pred = predict_from_proba(oof_proba, threshold).values
+        values = {
+            "accuracy": accuracy_score(y_true, y_pred),
+            "balanced_accuracy": balanced_accuracy_score(y_true, y_pred),
+            "precision": precision_score(y_true, y_pred, pos_label=positive, zero_division=0),
+            "recall": recall_score(y_true, y_pred, pos_label=positive, zero_division=0),
+            "f1": f1_score(y_true, y_pred, pos_label=positive, zero_division=0),
+            "share predicted yes": np.mean(y_pred == positive),
+        }
+        # False positive rate by group: NOT truly positive, but predicted positive.
+        for group in sorted(set(groups)):
+            negatives = (groups == group) & (y_true != positive)
+            if negatives.any():
+                values[f"FPR {group}"] = np.mean(y_pred[negatives] == positive)
+        columns[label] = values
+
+    table = pd.DataFrame(columns)
+    table["change"] = table.iloc[:, 1] - table.iloc[:, 0]
+
+    return (
+        "Threshold trade-off (development set, out-of-fold, same probabilities):\n\n"
+        + table.to_string(float_format=lambda v: f"{v:.3f}")
+    )
+
+
+def predict_from_proba(oof_proba: pd.DataFrame, threshold=0.5) -> pd.Series:
     """
     One predicted class per row, from the probability table.
       - 2 classes: the second class if its probability >= threshold
-        (the movable yes/no threshold, exactly as before);
+        (the movable yes/no threshold, exactly as before). `threshold`
+        can also be one value per row (each fold's own tuned threshold);
       - 3+ classes: the class with the highest probability (argmax).
     """
     classes = oof_proba.columns
@@ -154,7 +230,7 @@ def predict_from_proba(oof_proba: pd.DataFrame, threshold: float = 0.5) -> pd.Se
     return oof_proba.idxmax(axis=1)
 
 
-def oof_classification_report(y_true, oof_proba: pd.DataFrame, threshold: float = 0.5) -> str:
+def oof_classification_report(y_true, oof_proba: pd.DataFrame, threshold=0.5) -> str:
     """
     Confusion matrix and classification report of the
     out-of-fold predictions on the development set.
@@ -170,7 +246,7 @@ def oof_classification_report(y_true, oof_proba: pd.DataFrame, threshold: float 
         columns=[f"predicted {c}" for c in classes],
     )
 
-    rule = f"threshold {threshold}" if len(classes) == 2 else "highest probability"
+    rule = threshold_rule(threshold) if len(classes) == 2 else "highest probability"
 
     return (
         f"Out-of-fold predictions, development set ({rule}):\n\n"
@@ -185,7 +261,7 @@ def fairness_report(
     oof_proba: pd.DataFrame,
     extras: pd.DataFrame,
     sensitive_attr: str = "race",
-    threshold: float = 0.5,
+    threshold=0.5,
     positive_class=None,
     compare_compas: bool = True,
 ) -> str:
@@ -235,6 +311,8 @@ def fairness_report(
         f"but predicted '{positive_class}')",
         "",
     ]
+    if np.ndim(threshold) != 0:     # tell the reader the model's answers use the tuned thresholds
+        lines.insert(2, "(our model: each fold's own tuned threshold)")
 
     for label, col in predictions:
 

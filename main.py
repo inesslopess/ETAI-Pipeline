@@ -18,11 +18,14 @@ This orchestrates the full pipeline:
        (every metric in cv.metrics, out-of-fold probabilities)
     -> no-model floor (dummy) on the same folds
     -> optional tuning on cv.selection_metric (nested CV)
+    -> optional threshold tuning (two classes): the yes/no threshold is
+       chosen on each fold's training rows, after the hyperparameters
     -> out-of-fold evaluation (confusion matrix, fairness)
     -> refit final model on the full development set
     -> save the report and add one row to the scoreboard
     finally: save the best model's fitted pipeline (output.model_path),
-    which predict.py loads to predict new people,
+    which predict.py loads to predict new people (and, for two
+    classes, its yes/no threshold next to it: model_threshold.json),
     and explain it (W13, explain.enabled): permutation importance,
     SHAP and LIME, plots in results/explain_<run>/.
 """
@@ -55,9 +58,12 @@ from src.evaluate import (
     oof_classification_report,
     fairness_report,
     corrected_paired_test,
+    with_tuned_threshold,
+    oof_thresholds,
+    threshold_comparison_report,
 )
 from src.explain import explain_global, explain_rows
-from src.results import save_model, save_run, save_scores, versions_path
+from src.results import save_model, save_run, save_scores, save_threshold, threshold_path, versions_path
 from src.tuning import (
     tune_pipeline,
     nested_cross_validate,
@@ -186,6 +192,14 @@ def main():
     print(f"\nSaved the best model ({best['model']}, {selection_metric} {best['mean']:.3f}) -> {model_path}"
           f"   (library versions -> {versions_path(model_path)})")
 
+    # Two classes: its yes/no threshold is saved next to it (0.5 when not
+    # tuned), so predict.py answers yes/no like the evaluated model.
+    if len(class_names) == 2:
+        save_threshold(best["threshold"], best["threshold_metric"], model_path)
+        print(f"Saved its threshold ({best['threshold']:.3f}, "
+              f"{'tuned on ' + best['threshold_metric'] if best['threshold_metric'] else 'not tuned'})"
+              f" -> {threshold_path(model_path)}")
+
     # ---------------------------------------------------------
     # EXPLAIN THE SAVED MODEL (W13)
     # ---------------------------------------------------------
@@ -251,6 +265,11 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
     # W11: which anomaly detector adds the anomaly_score column ("none" = no column)
     anomaly_config = config.get("anomaly") or {}
     anomaly = anomaly_config.get("method", "none")
+    # Threshold tuning: two classes only. With 3+ classes the answer stays
+    # the class with the highest probability.
+    threshold_config = config.get("threshold") or {}
+    threshold_metric = threshold_config.get("metric", "balanced_accuracy")
+    threshold_enabled = threshold_config.get("enabled", False) and len(class_names) == 2
 
     # ---------------------------------------------------------
     # 6. METRICS AND STRATIFIED CROSS-VALIDATION
@@ -268,7 +287,8 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
 
     print(f"Model: {model_type}   |   selection metric: {selection_metric}   |   "
           f"{cv_config['n_splits']}-fold CV   |   imputer: {imputer}   |   anomaly: {anomaly}"
-          + ("   |   feature selection: on" if selection_enabled else ""))
+          + ("   |   feature selection: on" if selection_enabled else "")
+          + (f"   |   threshold: tuned on {threshold_metric}" if threshold_enabled else ""))
     print(f"Data:  {len(X_dev)} development rows   |   "
           f"{n_test} test rows locked away (not used)")
 
@@ -294,9 +314,22 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
         anomaly_config=anomaly_config,
     )
 
+    # Inner folds: Optuna tunes on them (step 9), and the threshold is
+    # chosen with them. Created here, so threshold tuning also works
+    # with tuning off.
+    tuning_config = config.get("tuning", {})
+    inner_cv = StratifiedKFold(
+        n_splits=tuning_config.get("n_splits", cv_config["n_splits"]),
+        shuffle=True,
+        random_state=tuning_config.get("random_state"),
+    )
+    threshold_scorer = build_scorers([threshold_metric])[threshold_metric] if threshold_enabled else None
+
     # ---------------------------------------------------------
     # 8. CROSS-VALIDATE ON DEVELOPMENT SET (+ NO-MODEL FLOOR)
     # ---------------------------------------------------------
+    # With threshold tuning, each fold's copy also chooses its threshold
+    # with the inner folds of that fold's training rows; its metrics use it.
     floor_pipeline = build_pipeline(
         config["preprocessing"],
         {"type": "dummy"},
@@ -309,7 +342,8 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
     )
 
     fold_scores, oof_proba = cross_validate_pipeline(
-        pipeline, X_dev, y_dev, cv,
+        with_tuned_threshold(pipeline, threshold_scorer, inner_cv) if threshold_enabled else pipeline,
+        X_dev, y_dev, cv,
         scorers, selection_metric, n_jobs,
     )
 
@@ -331,7 +365,6 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
     # ---------------------------------------------------------
     # 9. HYPERPARAMETER TUNING (OPTIONAL)
     # ---------------------------------------------------------
-    tuning_config = config.get("tuning", {})
     tuning_enabled = tuning_config.get("enabled", False)
     search_spaces = tuning_config.get("search_spaces") or {}
 
@@ -353,12 +386,7 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
         n_trials = tuning_config["n_trials"]
         tuning_seed = tuning_config["random_state"]
         optuna.logging.set_verbosity(optuna.logging.WARNING)
-
-        inner_cv = StratifiedKFold(
-            n_splits=tuning_config["n_splits"],
-            shuffle=True,
-            random_state=tuning_seed,
-        )
+        # inner_cv: created before step 8 (tuning.n_splits, tuning.random_state).
 
         # 1. Honest estimate on the same outer folds;
         #    its out-of-fold probabilities feed the reports.
@@ -368,6 +396,7 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
             pipeline, X_dev, y_dev, cv, inner_cv,
             scorers, selection_metric,
             search_space, n_trials, tuning_seed, n_jobs=n_jobs,
+            threshold_scorer=threshold_scorer,
         )
 
         print(f"  {selection_metric}: {final_scores['validation'].mean():.3f} ± "
@@ -396,7 +425,8 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
     # ---------------------------------------------------------
     # 10. EVERY METRIC, CONFUSION MATRIX, FAIRNESS
     # ---------------------------------------------------------
-    print(f"\nAll metrics ({'tuned model' if tuning_enabled else 'default hyperparameters'}, mean ± std)")
+    print(f"\nAll metrics ({'tuned model' if tuning_enabled else 'default hyperparameters'}"
+          f"{', tuned threshold' if threshold_enabled else ''}, mean ± std)")
     for name in metrics:
         print(f"  {name:<18s} {final_scores[name].mean():.3f} ± {final_scores[name].std(ddof=1):.3f}")
 
@@ -405,13 +435,29 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
     y_dev_named = pd.Series(class_names[y_dev], index=y_dev.index)
     oof_proba_named = oof_proba.set_axis(class_names, axis=1)
 
-    report += "\n\n" + oof_classification_report(y_dev_named, oof_proba_named)
+    # Threshold tuning: each row is answered yes/no with the threshold of
+    # the fold where it was a validation row (chosen without that row).
+    report_threshold = 0.5
+    if threshold_enabled:
+        report_threshold = oof_thresholds(final_scores, cv, X_dev, y_dev)
+        fold_thresholds = "  ".join(f"{t:.3f}" for t in final_scores["threshold"])
+        print(f"\nThreshold per fold ({threshold_metric}, chosen on each fold's training rows): {fold_thresholds}")
+        comparison = threshold_comparison_report(
+            y_dev_named, oof_proba_named, report_threshold, extras_dev,
+            sensitive_attr=config["data"]["sensitive_attr"], threshold_metric=threshold_metric,
+        )
+        print(f"\n{comparison}")
+        report += (f"\n\nThreshold per fold ({threshold_metric}, chosen on each fold's training rows): "
+                   f"{fold_thresholds}\n\n{comparison}")
+
+    report += "\n\n" + oof_classification_report(y_dev_named, oof_proba_named, threshold=report_threshold)
     fairness_config = config.get("fairness", {})
     report += "\n" + fairness_report(
         y_dev_named,
         oof_proba_named,
         extras_dev,
         sensitive_attr=config["data"]["sensitive_attr"],
+        threshold=report_threshold,
         positive_class=fairness_config.get("positive_class"),
         compare_compas=fairness_config.get("compare_compas_score", True),
     )
@@ -425,6 +471,17 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
 
     refit = f"Final model: {model_type} refit on all {len(X_dev)} development rows."
     report += "\n" + refit + "\n"
+
+    # The final threshold, chosen once: cross-validation (inner folds)
+    # on all development rows. The saved model stays the plain Pipeline;
+    # the threshold is saved next to it (main() -> model_threshold.json).
+    final_threshold = 0.5
+    if threshold_enabled:
+        final_threshold = float(
+            with_tuned_threshold(pipeline, threshold_scorer, inner_cv).fit(X_dev, y_dev).best_threshold_
+        )
+        refit += f"\nFinal threshold ({threshold_metric}, CV on all development rows): {final_threshold:.3f}"
+        report += refit.splitlines()[-1] + "\n"
 
     # Which features the final model actually uses.
     all_features = pipeline.named_steps["prep"].get_feature_names_out()
@@ -458,6 +515,8 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
         "scaler": config["preprocessing"]["scaler"],
         "imputer": imputer,
         "anomaly": anomaly,
+        "threshold_metric": threshold_metric if threshold_enabled else "none",
+        "threshold": final_threshold,
         "params": str(config["model"].get("params")),
         "tuned_params": str(study.best_params) if tuning_enabled else "",
         "metric": selection_metric,
@@ -482,10 +541,15 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
     if "anomaly" not in same.columns:
         same["anomaly"] = "none"
     same["anomaly"] = same["anomaly"].fillna("none")
+    # Runs from before threshold tuning have no threshold columns: they used 0.5.
+    for column, old in [("threshold", 0.5), ("threshold_metric", "none")]:
+        if column not in same.columns:
+            same[column] = old
+        same[column] = same[column].fillna(old)
 
     board = (
         same[["run", "model", "tuned", "feature_selection", "encoder", "scaler", "imputer",
-              "anomaly", "mean", "std", "untuned", "floor"]]
+              "anomaly", "threshold", "mean", "std", "untuned", "floor"]]
         .rename(columns={"mean": selection_metric})
         .to_string(index=False, float_format=lambda v: f"{v:.3f}")
     )
@@ -541,6 +605,8 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
         "std": final_scores["validation"].std(ddof=1),
         "report": path,
         "pipeline": pipeline,     # fitted on all dev rows; main() saves the best one
+        "threshold": final_threshold,                                   # 0.5 when not tuned
+        "threshold_metric": threshold_metric if threshold_enabled else None,
     }
 
 

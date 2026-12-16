@@ -13,6 +13,9 @@ through the saved Pipeline, with the values learned in training
 Safety checks (W10 challenge B4):
   - a column the model needs is missing -> stop with a clear message;
   - the libraries are not the versions the model was saved with -> warning.
+
+Threshold: the yes/no answer uses the threshold main.py saved next to the
+model (models/model_threshold.json). No file -> 0.5, with a warning.
 """
 import argparse
 import json
@@ -24,7 +27,7 @@ import pandas as pd
 import yaml
 
 from src.preprocessing import clean_dataset, split_features_target
-from src.results import library_versions, versions_path
+from src.results import library_versions, threshold_path, versions_path
 
 
 def check_columns(df: pd.DataFrame, X: pd.DataFrame, pipeline, config: dict) -> None:
@@ -51,15 +54,27 @@ def check_versions(model_path: str) -> list:
             for name, version in saved.items() if now.get(name) != version]
 
 
-def predict(df: pd.DataFrame, pipeline, config: dict) -> pd.DataFrame:
-    """Returns the id, the probability of the positive class and the prediction (at 0.5) for every row."""
+def load_threshold(model_path: str) -> tuple:
+    """
+    (threshold, warning): the yes/no threshold saved next to the model by main.py.
+    No file (e.g. a model saved before threshold tuning) -> 0.5 and a warning.
+    """
+    path = threshold_path(model_path)
+    if not os.path.exists(path):
+        return 0.5, f"no {path}: using the threshold 0.5"
+    with open(path) as f:
+        return float(json.load(f)["threshold"]), None
+
+
+def predict(df: pd.DataFrame, pipeline, config: dict, threshold: float = 0.5) -> pd.DataFrame:
+    """Returns the id, the probability of the positive class and the prediction (yes if >= threshold) for every row."""
     clean = clean_dataset(df, config["diagnostics"])
     X, _, _ = split_features_target(clean, config["data"], config["preprocessing"]["mnar_indicator_sources"])
     check_columns(df, X, pipeline, config)
     probability = pipeline.predict_proba(X)[:, 1]
     return pd.DataFrame({"id": df[config["diagnostics"]["id_column"]],
                          "probability": probability,
-                         "prediction": (probability >= 0.5).astype(int)})
+                         "prediction": (probability >= threshold).astype(int)})
 
 
 if __name__ == "__main__":
@@ -77,10 +92,14 @@ if __name__ == "__main__":
     for warning in check_versions(model_path):
         print(f"Warning: {warning}")
 
+    threshold, warning = load_threshold(model_path)
+    if warning:
+        print(f"Warning: {warning}")
+
     pipeline = joblib.load(model_path)
     try:
-        predictions = predict(pd.read_csv(args.input), pipeline, config)
+        predictions = predict(pd.read_csv(args.input), pipeline, config, threshold)
     except ValueError as error:
         sys.exit(f"Error: {error}")
     predictions.to_csv(args.output, index=False)
-    print(f"{len(predictions)} rows predicted -> {args.output}")
+    print(f"{len(predictions)} rows predicted (yes if probability >= {threshold:.3f}) -> {args.output}")

@@ -309,6 +309,8 @@ Two changes from the notebook's code: my pipeline has a `features` step (the eng
 - **Person 9783, high probability (0.84).** A 23-year-old man with 6 priors, charged with a felony. SHAP: the average person starts at 0.46, and having about one prior per adult year (+0.24) pushes him up the most, then his 6 priors (+0.06) and being under 25 (`age_cat` +0.03, `age` +0.02). LIME says the same: more than 4 priors (+0.34) and age 25 or under (+0.17). **They agree**, and LIME's fidelity R² is 0.71, which is good enough to trust it.
 - **Person 2656, low probability (0.22).** A 58-year-old man with 1 prior, also charged with a felony. SHAP: few priors for his age (−0.12), being older (`age` −0.08, `age_cat` −0.03) and only 1 prior (−0.04) bring him down from 0.46. LIME agrees on the direction: age over 42 (−0.16) and 0–2 priors (−0.12). **But LIME's R² is only 0.22**, so its linear model doesn't copy the real model well around this person. I would trust SHAP here and use LIME only as a rough check.
 
+**Extra: I tried to optimize the decision threshold.** Instead of always predicting "yes" at 0.5, the threshold is now chosen on the training rows to maximise balanced accuracy (`threshold` in `config.yaml`), saved next to the model and used by `predict.py`. For logistic regression it came out at 0.494, almost 0.5 (it already uses `class_weight: balanced`), so it changed very little: recall went from 0.567 to 0.588, and ROC-AUC stayed 0.721.
+
 ## Project structure
 
 ```

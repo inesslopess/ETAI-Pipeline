@@ -293,6 +293,17 @@ tuning:
 
 
 
+# DECISION THRESHOLD ---------------------------------------------------------------------
+
+# Two classes only: with 3 classes the answer is the class with the
+# highest probability, so this step is always skipped here.
+
+threshold:
+  enabled: false
+  metric: "balanced_accuracy"
+
+
+
 # OUTPUT ----------------------------------------------------------------------------
 
 output:

@@ -289,6 +289,20 @@ tuning:
 
 
 
+# DECISION THRESHOLD ---------------------------------------------------------------------
+
+# Two classes only: the yes/no threshold is chosen from the training rows
+# instead of always 0.5. Optuna still tunes the model on roc_auc (which
+# doesn't depend on the threshold); the threshold is a second step
+# (TunedThresholdClassifierCV, inner folds), chosen to maximise `metric`.
+# Saved next to the model (model_threshold.json) and used by predict.py.
+
+threshold:
+  enabled: true
+  metric: "balanced_accuracy"   # any of cv.metrics that uses yes/no answers (not roc_auc / average_precision)
+
+
+
 # EXPLANATIONS (W13) -------------------------------------------------------------------
 
 # After all models run, the saved (best) model is explained: permutation

@@ -22,8 +22,11 @@ This orchestrates the full pipeline:
     -> refit final model on the full development set
     -> save the report and add one row to the scoreboard
     finally: save the best model's fitted pipeline (output.model_path),
-    which predict.py loads to predict new people.
+    which predict.py loads to predict new people,
+    and explain it (W13, explain.enabled): permutation importance,
+    SHAP and LIME, plots in results/explain_<run>/.
 """
+import os
 import sys
 
 import pandas as pd
@@ -53,6 +56,7 @@ from src.evaluate import (
     fairness_report,
     corrected_paired_test,
 )
+from src.explain import explain_global, explain_rows
 from src.results import save_model, save_run, save_scores, versions_path
 from src.tuning import (
     tune_pipeline,
@@ -182,6 +186,51 @@ def main():
     print(f"\nSaved the best model ({best['model']}, {selection_metric} {best['mean']:.3f}) -> {model_path}"
           f"   (library versions -> {versions_path(model_path)})")
 
+    # ---------------------------------------------------------
+    # EXPLAIN THE SAVED MODEL (W13)
+    # ---------------------------------------------------------
+    # The model that predict.py uses is the one worth explaining.
+    # Global: permutation importance (on the same folds) and mean |SHAP|.
+    # Local: SHAP and LIME for the people in explain.ids.
+    # Plots -> results/explain_<run>/; the text is printed and added
+    # to that model's report.
+    explain_config = config.get("explain") or {}
+    if explain_config.get("enabled", False):
+        if len(class_names) != 2:
+            print("\nexplain: only for two classes (probability of class 1); skipped.")
+        else:
+            print(f"\nExplaining the saved model ({best['model']}) ... permutation importance refits it once per fold",
+                  flush=True)
+            explain_dir = os.path.join(config.get("output", {}).get("results_dir", "results"),
+                                       f"explain_{best['run']}")
+            explanations = explain_global(best["pipeline"], X_dev, y_dev, build_cv(config["cv"]),
+                                          config, explain_dir)
+
+            # The people to explain, found by their id in the cleaned data.
+            id_column = config["diagnostics"].get("id_column")
+            ids = df_clean[id_column].loc[X_dev.index]
+            wanted = explain_config.get("ids") or []
+            rows = X_dev[ids.isin(wanted).to_numpy()]
+            rows.index = ids[rows.index]
+            missing = [i for i in wanted if i not in set(rows.index)]
+            if missing:
+                explanations += f"\nids not in the development set (skipped): {missing}\n"
+            explanations += explain_rows(best["pipeline"], X_dev, rows, config, explain_dir)
+
+            print(explanations)
+            with open(best["report"], "a", encoding="utf-8") as f:
+                f.write("\n" + explanations)
+
+
+def build_cv(cv_config: dict) -> StratifiedKFold:
+    """The outer folds from config.yaml -> cv. Same settings = the same folds every time."""
+    shuffle = cv_config.get("shuffle", True)
+    return StratifiedKFold(
+        n_splits=cv_config["n_splits"],
+        shuffle=shuffle,
+        random_state=cv_config.get("random_state") if shuffle else None,
+    )
+
 
 def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
     """
@@ -215,12 +264,7 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
     scorers = build_scorers(metrics)
     n_jobs = cv_config.get("n_jobs", 1)
 
-    shuffle = cv_config.get("shuffle", True)
-    cv = StratifiedKFold(
-        n_splits=cv_config["n_splits"],
-        shuffle=shuffle,
-        random_state=cv_config.get("random_state") if shuffle else None,
-    )
+    cv = build_cv(cv_config)
 
     print(f"Model: {model_type}   |   selection metric: {selection_metric}   |   "
           f"{cv_config['n_splits']}-fold CV   |   imputer: {imputer}   |   anomaly: {anomaly}"
@@ -490,6 +534,7 @@ def run_model(config, X_dev, y_dev, extras_dev, n_test, class_names):
     print(f"\n{refit}\n{features}\nFull report (per-fold tables, tuning, confusion matrix, fairness): {path}")
 
     return {
+        "run": run,               # W13: names the explain_<run> folder
         "model": model_type,
         "tuned": tuning_enabled,
         "mean": final_scores["validation"].mean(),

@@ -274,6 +274,41 @@ All four mistakes make the score look better than it would be in real life.
 - **Gap:** if the target looks 90 days ahead, leave 90 days between training and validation.
 - **Features:** use only what happened before each row's date.
 
+# Week 13 – Explaining the model (permutation importance, SHAP, LIME)
+
+**New: `src/explain.py`**
+
+After all models run, `main.py` explains the **saved model** (the best one, the one `predict.py` uses). The plots go to `results/explain_<run>/` and the text goes at the end of that model's report. Settings are in the `explain` section of `config.yaml`.
+
+- **Global** (what drives the model over everyone):
+  - **Permutation importance**: shuffle one column and see how much ROC-AUC drops. It is measured on the validation rows of each fold, so it shows what helps the model *be right*.
+  - **Mean |SHAP|**: how much each feature moves the probability, on average.
+- **Local** (why *this* person got *this* probability):
+  - **SHAP waterfall**: starts at the average person's probability, and each feature adds or removes a bit until it reaches the person's probability.
+  - **LIME**: a small linear model fitted only around the person. Its fidelity R² says how well it copies the real model there.
+
+Two changes from the notebook's code: my pipeline has a `features` step (the engineered features) that has no column names, so `model_input` skips it. And for models SHAP can't open as trees (e.g. the oblique forest, about 8 s per person), it explains only `n_rows_slow: 100` people instead of 1000.
+
+**The 3 most important features** (full run: the saved model is tuned XGBoost, ROC-AUC 0.729 ± 0.012)
+
+| Rank | Permutation importance (drop in ROC-AUC) | SHAP (mean \|SHAP\|) |
+|------|------------------------------------------|----------------------|
+| 1 | `priors_count` 0.145 | `priors_per_adult_year` 0.089 |
+| 2 | `age` 0.058 | `priors_count` 0.044 |
+| 3 | `age_cat` 0.005 | `age` 0.043 |
+
+![Both rankings side by side](images/week13/rankings.png)
+
+**Same order? No**, and the reason is my engineered features. Permutation importance shuffles the **original** columns: when `priors_count` is shuffled, `priors_per_adult_year` (built from it inside the pipeline) is broken too, so `priors_count` gets all the credit. SHAP looks at what the **model receives**, so it splits that credit, and most of it goes to `priors_per_adult_year`. Both still say the same thing: **priors and age drive the model**, and everything else matters very little.
+
+**Two people explained in plain words**
+
+![Person 9783: SHAP and LIME](images/week13/person_9783.png)
+![Person 2656: SHAP and LIME](images/week13/person_2656.png)
+
+- **Person 9783, high probability (0.84).** A 23-year-old man with 6 priors, charged with a felony. SHAP: the average person starts at 0.46, and having about one prior per adult year (+0.24) pushes him up the most, then his 6 priors (+0.06) and being under 25 (`age_cat` +0.03, `age` +0.02). LIME says the same: more than 4 priors (+0.34) and age 25 or under (+0.17). **They agree**, and LIME's fidelity R² is 0.71, which is good enough to trust it.
+- **Person 2656, low probability (0.22).** A 58-year-old man with 1 prior, also charged with a felony. SHAP: few priors for his age (−0.12), being older (`age` −0.08, `age_cat` −0.03) and only 1 prior (−0.04) bring him down from 0.46. LIME agrees on the direction: age over 42 (−0.16) and 0–2 priors (−0.12). **But LIME's R² is only 0.22**, so its linear model doesn't copy the real model well around this person. I would trust SHAP here and use LIME only as a rough check.
+
 ## Project structure
 
 ```
@@ -293,6 +328,7 @@ All four mistakes make the score look better than it would be in real life.
 │   ├── preprocessing.py    # cleaning + train/test split + AnomalyScore (week 11)
 │   ├── model.py             # model construction
 │   ├── evaluate.py         # accuracy metrics + fairness check
+│   ├── explain.py          # week 13: permutation importance, SHAP and LIME of the saved model
 │   └── results.py          # saves each run's report to disk
 ├── results/                # created automatically -- one file per run (not tracked in git)
 ├── models/                 # created automatically -- model.joblib + model_versions.json (not tracked in git)
@@ -319,6 +355,7 @@ This table is updated after each practical class, so you can always see what cha
 | 10 | Extra challenges B2 & B4 | B2: `use_categorical` lets the numeric imputer also see the categorical columns (`NumericImputerWithHelpers`); `compare_imputers.py` measures the guesses on hidden values (`age` error more than halved, model score not significantly different, so left off). B4: `predict.py` stops with a clear message when a column is missing, library versions saved next to the model and checked when loading, `tests/test_predict.py`. |
 | 11 | Outliers & anomaly score | Optional `AnomalyScore` step after the preprocessor (`anomaly.method` in `config.yaml`: none, isolation_forest, lof), fitted on each fold's training rows, adds one `anomaly_score` column; method in the scoreboard and report header, `anomaly_score` in the kept features. `check_anomalies.py`: the top 5% most unusual reoffend more (65% vs 44% for Isolation Forest), but the score didn't improve logistic regression or XGBoost (no significant difference), so left at `none`. |
 | 12 | Time-dependent data | No code change: COMPAS has no date column, so the shuffled stratified folds stay. The README explains what would change with dated data (time-ordered folds, a gap, past-only features). |
+| 13 | Explaining the model | New `src/explain.py`: `main.py` explains the saved model with permutation importance and mean \|SHAP\| (global) and with SHAP waterfalls and LIME for chosen people (local), plots in `results/explain_<run>/`, text in the report (`explain` in `config.yaml`). `shap`, `lime`, `matplotlib` added to `requirements.txt`. |
 
 ## Environment setup
 

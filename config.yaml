@@ -289,6 +289,24 @@ tuning:
 
 
 
+# EXPLANATIONS (W13) -------------------------------------------------------------------
+
+# After all models run, the saved (best) model is explained: permutation
+# importance and SHAP (global), SHAP waterfall and LIME for the people in
+# `ids` (local). Plots -> results/explain_<run>/, text -> the run's report.
+
+explain:
+  enabled: true
+  n_rows: 1000                  # development rows SHAP explains for the global plots (tree models: fast)
+  n_rows_slow: 100              # the same for models TreeSHAP can't open (seconds per row for some)
+  n_background: 100             # rows that define "the average person" for SHAP
+  n_repeats: 5                  # permutation importance: shuffles per column and fold
+  lime_num_features: 5          # features LIME's local linear model may use
+  random_state: 42
+  ids: [9783, 2656]             # values of diagnostics.id_column; ids not in the development set are skipped
+
+
+
 # OUTPUT ----------------------------------------------------------------------------
 
 output:

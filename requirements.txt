@@ -6,3 +6,6 @@ category_encoders
 optuna>=4.0
 xgboost>=2.0
 joblib
+shap
+lime
+matplotlib
